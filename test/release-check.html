@@ -85,7 +85,11 @@
   // ?oldcfg={minutes, country}: dashboard settings (Pro, EU-only) cached that many minutes ago, with the
   // country the visitor was in then. ?nowcfg=<country>|fail: what the settings request answers now.
   var EUCFG = { template: 'frost', plan: 'pro', lang: 'en', categories: ['necessary', 'analytics', 'marketing', 'functional'] };
-  if (q.has('oldcfg')) {
+  // ?nowset={…}: other settings in that answer (consentVersion, categories, texts). ?nocache=1: the browser
+  // refuses to save settings. window.loads: how many times this page has been loaded (reloads included).
+  var loadKey = 'rc_loads_' + frostBannerConfig.site;
+  try { window.loads = (reloaded ? +sessionStorage.getItem(loadKey) || 0 : 0) + 1; sessionStorage.setItem(loadKey, loads); } catch (e) {}
+  if (q.has('oldcfg') && !(reloaded && q.has('nowset') && q.get('nocache') !== '1')) {
     var old = JSON.parse(q.get('oldcfg'));
     localStorage.setItem('fb_cfg_' + frostBannerConfig.site, JSON.stringify({ t: Date.now() - old.minutes * 6e4,
       c: Object.assign({}, EUCFG, { geo: { mode: 'eu', country: old.country } }) }));
@@ -96,11 +100,15 @@
     window.fetch = function (u) {
       if (!/\/v1\/config\//.test(String(u))) return fetch0.apply(window, arguments);
       cfgRequests++;
-      return new Promise(function (r) { setTimeout(r, 300); }).then(function () {
+      return new Promise(function (r) { setTimeout(r, +q.get('nowdelay') || 300); }).then(function () {
         if (now0 === 'fail') throw new TypeError('Failed to fetch');
-        return new Response(JSON.stringify(Object.assign({}, EUCFG, { geo: { mode: 'eu', country: now0 } })), { status: 200 });
+        return new Response(JSON.stringify(Object.assign({}, EUCFG, { geo: { mode: 'eu', country: now0 } }, JSON.parse(q.get('nowset') || '{}'))), { status: 200 });
       });
     };
+  }
+  if (q.get('nocache') === '1') {
+    var set1 = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (k) { if (/^fb_cfg_/.test(k)) throw new Error('QuotaExceededError'); return set1.apply(this, arguments); };
   }
   // ?log=0,500,201: answers of the consent log, one per request (0 = no connection, the last one repeats).
   // -1 = no answer ever. Requests are kept in window.logged. ?nokeep=1: an old browser without fetch keepalive.
@@ -125,6 +133,8 @@
     var set0 = Storage.prototype.setItem;
     Storage.prototype.setItem = function (k) { if (/^fb_log_/.test(k)) throw new Error('QuotaExceededError'); return set0.apply(this, arguments); };
   }
+  // getKnown() right after the script, before the page is parsed
+  window.recordKnown = function () { window.knownAtLoad = FrostBanner.getKnown ? { v: FrostBanner.getKnown(), status: FrostBanner.getStatus() } : 'no getKnown'; };
   // getStatus()/getSource() at the moment the script's onload fires
   window.recordOnload = function () {
     window.atOnload = { status: FrostBanner.getStatus ? FrostBanner.getStatus() : 'no getStatus', source: FrostBanner.getSource ? FrostBanner.getSource() : 'no getSource' };
@@ -146,7 +156,7 @@
       document.head.appendChild(s);
     });
   } else {
-    document.write('<script src="' + src.replace(/[<>"&]/g, encodeURIComponent) + '" onload="recordOnload()"><\/script>');
+    document.write('<script src="' + src.replace(/[<>"&]/g, encodeURIComponent) + '" onload="recordOnload()"><\/script><script>recordKnown()<\/script>');
   }
 })();
 </script>
@@ -1508,6 +1518,71 @@ if (!FB_LOCAL) {
       p.done();
     } catch (e) {
       check('24. consent log delivery: group stopped by an exception', 'no exception', String(e && e.stack || e), false);
+    }
+
+    // ---------- 25. the settings changed since the last visit ----------
+    group('25. The settings changed since the last visit');
+    try {
+      var n25 = 0, OLD25 = '{"minutes":30,"country":"DE"}';
+      var again = async function (params, inline) {
+        var pp = await open(Object.assign({ oldcfg: OLD25, nowcfg: 'DE', age: 10,
+          cfg: JSON.stringify(Object.assign({ site: 'rc-set-' + Date.now() + '-' + (n25++) }, inline || {})) }, params));
+        await tick(+(params.nowdelay || 0) + 700);
+        if (params.act) { pp.sr().querySelector('[data-a="' + params.act + '"]').click(); await tick(100); }
+        await waitFor(function () { var x = pp.f.contentWindow; return x && x.FrostBanner && x.document.readyState === 'complete' && x.FrostBanner.getStatus() !== 'pending'; }, 6000);
+        await tick(700);
+        var W25 = pp.f.contentWindow, h25 = W25.document.getElementById('frostbanner');
+        var res = { status: W25.FrostBanner.getStatus(), consent: W25.FrostBanner.getConsent(), loads: W25.loads, ran: W25.order.indexOf('inline lib=true') > -1,
+          banner: !!(h25 && h25.shadowRoot && h25.shadowRoot.querySelector('.card.m')),
+          events: W25.fbDetails.filter(function (e) { return e.name === 'change' || e.name === 'shown'; }).map(function (e) { return e.name + (e.detail.source ? ':' + e.detail.source : ''); }).join(' '), known: W25.knownAtLoad,
+          cv: (JSON.parse(localStorage.getItem('fb_consent')) || {}).cv };
+        pp.done();
+        return res;
+      };
+      var a25 = await again({ nowset: '{"consentVersion":2}' });
+      check('consentVersion raised, settings cached 30 minutes ago: withdrawn and asked on this page, without a reload', 'restore, withdrawn, shown; 1 load', a25,
+        a25.events === 'change:restore change:withdrawn shown' && a25.status === 'shown' && a25.banner && a25.consent === null && a25.loads === 1);
+      a25 = await again({ nowset: '{"consentVersion":2}', act: 'accept' });
+      check('… and the new answer is stored for the new version', 'decided, cv 2, 1 load', a25, a25.status === 'decided' && a25.cv === 2 && a25.loads === 1);
+      a25 = await again({ nowset: '{"consentVersion":2}', act: 'reject' });
+      check('… "Reject all" then reloads the page, because scripts of the old choice are running', 'decided, analytics off, nothing ran after 2 loads', a25,
+        a25.status === 'decided' && a25.consent.analytics === false && !a25.ran && a25.loads === 2);
+      a25 = await again({ nowset: '{"consentVersion":2}', nowdelay: '3200' });
+      check('the server answers after 3 seconds: asked as soon as the answer is there', 'withdrawn, shown', a25, a25.events === 'change:restore change:withdrawn shown' && a25.loads === 1);
+      a25 = await again({ nowset: '{"categories":["necessary","analytics","marketing"]}' });
+      check('a category was removed: asked on this page', 'withdrawn, shown; 1 load', a25, a25.events === 'change:restore change:withdrawn shown' && a25.consent === null && a25.loads === 1);
+      a25 = await again({ age: 'none', nowset: '{"consentVersion":2}', act: 'accept' });
+      check('banner already open when the new version arrives: the answer is stored for the new version', 'decided, cv 2', a25, a25.status === 'decided' && a25.cv === 2 && a25.loads === 1);
+      a25 = await again({ nowset: '{"version":9,"template":"glacier","texts":{"title":"New"}}' });
+      check('only texts and style were edited: the choice stays, nothing is redrawn', 'decided, change:restore only, 1 load', a25,
+        a25.status === 'decided' && a25.events === 'change:restore' && a25.loads === 1);
+      a25 = await again({ nowset: '{"consentVersion":2}', nocache: '1' });
+      check('settings cannot be saved in the browser: no reload loop', 'decided, 1 load', a25, a25.status === 'decided' && a25.loads === 1);
+      a25 = await again({ nowcfg: 'fail' });
+      check('no answer from the server: the choice stays', 'decided, 1 load', a25, a25.status === 'decided' && a25.loads === 1);
+      a25 = await again({ age: 'none', nowset: '{"consentVersion":2}' });
+      check('no valid choice: the open banner is redrawn with the new settings, no reload', 'shown, shown; 1 load', a25, a25.events === 'shown shown' && a25.banner && a25.loads === 1);
+      a25 = await again({ age: 'none', nowset: '{"texts":{"title":"New"}}' });
+      check('no valid choice, only a text changed: the open banner is left as it is', 'shown', a25, a25.events === 'shown' && a25.loads === 1);
+
+      // getKnown(): the answer for integrations before the page is parsed
+      var known = function (r) { return r.known && r.known !== 'no getKnown' ? r.known.v : 'no answer'; };
+      a25 = await again({});
+      check('getKnown() with a valid choice and cached settings: the choice, before the start', 'pending; analytics on, marketing off', a25.known,
+        a25.known.status === 'pending' && known(a25).analytics === true && known(a25).marketing === false);
+      a25 = await again({ age: 200 });
+      check('getKnown() with an expired choice', 'null', a25.known, known(a25) === null);
+      a25 = await again({ age: 'none', oldcfg: '{"minutes":5,"country":"US"}' });
+      check('getKnown() outside the region', 'everything on', a25.known, !!known(a25) && known(a25).marketing === true);
+      a25 = await again({ age: 'none', oldcfg: '{"minutes":30,"country":"US"}' });
+      check('getKnown() with an old cached country outside the region', 'null', a25.known, known(a25) === null);
+      p = await open({ nowcfg: 'DE', age: 10, cfg: JSON.stringify({ site: 'rc-set-new-' + Date.now() }) });
+      check('getKnown() without cached settings: null, the choice has to be checked first', 'null', p.W.knownAtLoad, !!p.W.knownAtLoad && p.W.knownAtLoad.v === null);
+      await waitFor(function () { return p.W.FrostBanner.getStatus() === 'decided'; }, 4000);
+      check('… and after the start the choice in force', 'analytics on', p.W.FrostBanner.getKnown && p.W.FrostBanner.getKnown(), !!p.W.FrostBanner.getKnown && p.W.FrostBanner.getKnown().analytics === true);
+      p.done();
+    } catch (e) {
+      check('25. changed settings: group stopped by an exception', 'no exception', String(e && e.stack || e), false);
     }
 
     // ---------- summary ----------

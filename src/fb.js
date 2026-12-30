@@ -1,4 +1,4 @@
-/*! FrostBanner v0.5.3 — beautiful cookie banners */
+/*! FrostBanner v0.5.4 — beautiful cookie banners */
 (function (w, d) {
   'use strict';
   if (w.FrostBanner) return;
@@ -94,7 +94,7 @@
   var L = {}, mem = null, stored = null, state = null, draft = { necessary: true };
   // For integrations (GTM template): 'pending' until start() ran, 'shown' while the banner waits
   // for a choice, 'decided' once a choice is applied; source = source of the last applied choice.
-  var status = 'pending', source = null, started = false, draftTouched = false;
+  var status = 'pending', source = null, started = false, settled = false, draftTouched = false;   // settled: the settings start() uses are loaded
   var host, root, view = 'main', mode = null, typed = false, preview = false;
 
   function assign(t) {
@@ -832,7 +832,7 @@
     watcher.observe(d.documentElement, { childList: true, subtree: true });
   }
 
-  function start() {
+  function start(stay) {   // stay: never reload the page (see refreshed())
     started = true;
     watch();
     // A choice made before start() (FrostBanner.open() + Save while the page was still loading or
@@ -872,7 +872,7 @@
       prefsOpen = mode === 'banner' && view === 'prefs';
       // Scripts it already ran cannot be unloaded: reload, as on any withdrawal (no loop: the
       // stored record is invalid for these settings, so the reloaded page just shows the banner).
-      if (Object.keys(ran).length && cfg.reloadOnWithdraw !== false && !cfg.container && !preview) {
+      if (stay !== true && Object.keys(ran).length && cfg.reloadOnWithdraw !== false && !cfg.container && !preview) {
         emit('reload', { categories: Object.keys(ran) });
         // The page is going away: no banner and no 'shown' now; the reloaded page asks.
         try { location.reload(); } catch (e) {}
@@ -897,7 +897,7 @@
   gcm('default'); // must run before any Google tag loads
 
   // ---------- remote config: /v1/config/:site, cached in localStorage ----------
-  // Fresh cache (< 10 min): used as is. Stale cache: used now, refreshed in the background.
+  // Fresh cache (< 10 min): used as is. Stale cache: used now, refreshed in the background (see refreshed()).
   // No cache: wait for the server (max 2.5 s), then fall back to the inline config.
   // Exception, EU-only banner: the country in a stale cache says where the visitor was then, not where
   // they are now. If it is outside the region it is not used: a visitor without a valid choice waits for
@@ -905,11 +905,11 @@
   var CK = 'fb_cfg_' + cfg.site, FRESH = 6e5;
   function cfgUrl() { try { return new URL('/v1/config/' + encodeURIComponent(cfg.site), cfg.endpoint).href; } catch (e) { return null; } }
   function readCache() { try { var o = JSON.parse(w.localStorage.getItem(CK)); return o && o.t ? o : null; } catch (e) { return null; } }
-  function fetchRemote(done) {
+  function fetchRemote(done, background) {
     var url = cfgUrl(), fin = false;
     function end(r) { if (!fin) { fin = true; done(r); } }
     if (!url || typeof fetch !== 'function') return end(null);
-    var tm = setTimeout(function () { end(undefined); }, 2500);
+    var tm = background ? 0 : setTimeout(function () { end(undefined); }, 2500);   // nobody waits for a background refresh
     fetch(url, { credentials: 'omit', cache: 'no-store' }).then(function (res) {
       return res.status === 404 ? { plan: 'free', published: false } : res.ok ? res.json() : null;   // unknown site = Free
     }).then(function (j) {
@@ -917,6 +917,20 @@
       if (j) { try { w.localStorage.setItem(CK, JSON.stringify({ t: Date.now(), c: j })); } catch (e) {} }
       end(j || undefined);
     }).catch(function () { clearTimeout(tm); end(undefined); });
+  }
+  // The answer to a background refresh. The new settings are for the next page, with one exception: they
+  // make the visitor's choice invalid (the owner raised consentVersion or changed the categories). Then the
+  // choice is withdrawn and the banner asks on this page, not one page later; a banner that is already open
+  // is redrawn, so the answer is given to the new settings. The page is not reloaded: the visitor did
+  // nothing, and a reload would repeat a request such as "?add-to-cart=1" or empty a form.
+  // Not saved in the cache (storage full): left alone, the next page would start with the old settings again.
+  function refreshed(r, before) {
+    var c = readCache();
+    if (!r || !c || c.t === before) return;
+    if (!started) return useRemote(r);
+    var old = assign({}, cfg), was = consentVersion() + ':' + catKey();
+    useRemote(r);
+    if (was !== consentVersion() + ':' + catKey()) start(true); else cfg = old;
   }
   function boot() {
     var remote = user.remote !== false && cfg.site !== 'demo' && cfg.endpoint && !cfg.container;
@@ -927,23 +941,32 @@
       var age = Date.now() - c.t, fresh = age >= 0 && age <= FRESH;   // age < 0: the clock was set back
       wait = false;
       if (!fresh && !inRegion()) { cfg.geo.country = null; wait = !valid(readStore()); }
-      if (!fresh && !wait) fetchRemote(function () {});
+      if (!fresh && !wait) fetchRemote(function (r) { refreshed(r, c.t); }, true);
     }
     if (!wait) return ready();
     fetchRemote(function (r) { if (r) useRemote(r); ready(); });
   }
   function ready() {
-    if (d.readyState === 'loading') d.addEventListener('DOMContentLoaded', start); else start();
+    settled = true;
+    if (d.readyState === 'loading') d.addEventListener('DOMContentLoaded', start); else start();   // the event is not "true": see stay
   }
   boot();
   try { if (cfg.endpoint) flush(); } catch (e) {}   // records an earlier page could not deliver
 
   // ---------- public API ----------
   w.FrostBanner = {
-    version: '0.5.3',
+    version: '0.5.4',
     open: function () { openPrefs(); },
     getConsent: function () { return state ? assign({}, state) : null; },
     getStatus: function () { return status; },   // 'pending' | 'shown' | 'decided'
+    // What start() is about to apply without asking: the stored choice, if it is valid, or everything for a
+    // visitor outside the region. null: the visitor will be asked, or the settings are not loaded yet. For
+    // integrations that need an answer before the page is parsed; once a choice is in force, that one.
+    getKnown: function () {
+      if (state) return assign({}, state);
+      var s = settled && status === 'pending' ? readStore() : null;
+      return valid(s) ? assign({}, s.c) : settled && status === 'pending' && !inRegion() ? acceptAll() : null;
+    },
     getSource: function () { return source; },   // 'restore' | 'outside_region' | 'accept_all' | 'reject_all' | 'custom' | null
     on: function (e, f) { (L[e] = L[e] || []).push(f); },
     templates: Object.keys(TPL),

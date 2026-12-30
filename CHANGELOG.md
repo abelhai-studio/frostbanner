@@ -4,6 +4,14 @@ All notable changes to the FrostBanner widget. The format follows [Keep a Change
 
 ## [Unreleased]
 
+## [0.5.4] - 2026-12-30
+
+### Added
+- `FrostBanner.getKnown()`: the choice that applies without asking, available right after the script and before the page is parsed. For integrations (the WordPress plugin uses it for the WP Consent API).
+
+### Fixed
+- After `consentVersion` was raised or the categories were changed, a returning visitor whose cached settings were older than 10 minutes kept the old choice for one more page. Now the old choice is withdrawn and the banner asks on the first page, as soon as the new settings arrive. The page is not reloaded for this.
+
 ## [0.5.3] - 2026-12-30
 
 ### Fixed

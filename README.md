@@ -107,16 +107,21 @@ FrostBanner.open();          // open the preferences
 FrostBanner.getConsent();    // { necessary: true, analytics: false, ... } or null
 FrostBanner.getStatus();     // 'pending' | 'shown' | 'decided' (see below)
 FrostBanner.getSource();     // source of the applied choice or null (see below)
+FrostBanner.getKnown();      // choice that needs no question, before the page is parsed (see below)
 FrostBanner.on('change', function (e) { console.log(e.choices, e.source); });
 FrostBanner.reset();         // forget the choice (testing; reload the page afterwards)
 FrostBanner.show();          // show the banner again (main view)
 FrostBanner.configure({ template: 'midnight', accent: '#e0a33a' }); // change settings and redraw (previews)
 FrostBanner.templates;       // names of the 14 built-in styles
 FrostBanner.languages;       // codes of the 29 built-in languages
-FrostBanner.version;         // e.g. "0.5.3"
+FrostBanner.version;         // e.g. "0.5.4"
 ```
 
 `getStatus()` is `'pending'` until FrostBanner has started (it waits for the page to be parsed and, without cached dashboard settings, for the settings request), `'shown'` while the banner waits for a choice, and `'decided'` once a choice is applied (`getConsent()` then returns it). `getSource()` returns how that choice was made — `'restore'`, `'outside_region'`, `'accept_all'`, `'reject_all'` or `'custom'`, the same values as `source` in the `change` event — or `null` when there is no choice. Both are already updated inside `change` listeners. After `reset()` the status is `'shown'` again (`'decided'` outside the region; `'pending'` if FrostBanner had not started yet) and the source `null` (`'outside_region'` outside the region). Integrations such as the GTM template can read them as soon as the script has loaded: when FrostBanner starts synchronously (script added after the page was parsed, settings cached) the status is already final at the script's `onload`. If it is still `'pending'` there, listen for the `shown` and `change` events. A banner opened by `open()` or `show()` before the start counts as `'shown'`, and preferences opened then stay open through the start (switches the visitor changed are kept; untouched ones show a stored choice); a choice made then stays in force after the start if it still fits the final settings (no second `change` event), otherwise it is withdrawn and the banner asks again. That withdrawal is announced by a `consentmode` event (`kind: 'update'`, everything denied) and a `change` event with `source: 'withdrawn'` and every category except `necessary` off (inside it `getStatus()` / `getConsent()` / `getSource()` already return `'pending'` / `null` / `null`); then the banner asks again (`shown`, status `'shown'`). If scripts of that choice already ran, the page reloads right after that `change` event: no banner and no `shown` event before it goes away, and the reloaded page asks. `'withdrawn'` appears only in this `change` event, never in `getSource()`.
+
+`getKnown()` is for integrations that need an answer right after the script, before the page is parsed. It returns the choice FrostBanner is about to apply without asking (a stored choice that is still valid, or everything outside the region), later the choice in force, and `null` when the visitor will be asked or the settings are not loaded yet.
+
+Cached dashboard settings older than 10 minutes are used at once and refreshed in the background. If the stored choice is no longer valid with the new settings (`consentVersion` raised, categories changed), it is withdrawn on the same page (`change` with `source: 'withdrawn'`) and the banner asks again. The page is not reloaded for this; a banner that is already open is redrawn. All other changes show on the next page.
 
 Events: `change`, `consentmode`, `script`, `embed`, `log`, `shown`, `skip`, `reload`. They are also dispatched on `window` as `frostbanner:<name>`.
 
