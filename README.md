@@ -23,7 +23,7 @@ The hosted service at [frostbanner.com](https://frostbanner.com) adds the dashbo
 - **Respects Global Privacy Control**: when the browser sends the GPC signal, "Accept all" leaves Marketing off (the visitor can still switch it on in the preferences; `respectGpc: false` turns this off)
 - **Removes known analytics and marketing cookies** when consent is withdrawn
 - Built-in texts in **29 languages** (all EU languages plus Norwegian, Catalan, Turkish, Ukrainian and Russian), all texts can be replaced
-- **No dependencies**, about 60 KB minified (about 23 KB compressed), Shadow DOM (does not touch your site's CSS)
+- **No dependencies**, about 65 KB minified (about 26 KB compressed), Shadow DOM (does not touch your site's CSS)
 - Asks again when the set of categories changes, after `maxAgeDays`, or when you raise `consentVersion` (for example after changing your cookie policy). Text and colour edits do not ask again
 
 ## Install
@@ -113,7 +113,7 @@ FrostBanner.show();          // show the banner again (main view)
 FrostBanner.configure({ template: 'midnight', accent: '#e0a33a' }); // change settings and redraw (previews)
 FrostBanner.templates;       // names of the 14 built-in styles
 FrostBanner.languages;       // codes of the 29 built-in languages
-FrostBanner.version;         // e.g. "0.5.2"
+FrostBanner.version;         // e.g. "0.5.3"
 ```
 
 `getStatus()` is `'pending'` until FrostBanner has started (it waits for the page to be parsed and, without cached dashboard settings, for the settings request), `'shown'` while the banner waits for a choice, and `'decided'` once a choice is applied (`getConsent()` then returns it). `getSource()` returns how that choice was made — `'restore'`, `'outside_region'`, `'accept_all'`, `'reject_all'` or `'custom'`, the same values as `source` in the `change` event — or `null` when there is no choice. Both are already updated inside `change` listeners. After `reset()` the status is `'shown'` again (`'decided'` outside the region; `'pending'` if FrostBanner had not started yet) and the source `null` (`'outside_region'` outside the region). Integrations such as the GTM template can read them as soon as the script has loaded: when FrostBanner starts synchronously (script added after the page was parsed, settings cached) the status is already final at the script's `onload`. If it is still `'pending'` there, listen for the `shown` and `change` events. A banner opened by `open()` or `show()` before the start counts as `'shown'`, and preferences opened then stay open through the start (switches the visitor changed are kept; untouched ones show a stored choice); a choice made then stays in force after the start if it still fits the final settings (no second `change` event), otherwise it is withdrawn and the banner asks again. That withdrawal is announced by a `consentmode` event (`kind: 'update'`, everything denied) and a `change` event with `source: 'withdrawn'` and every category except `necessary` off (inside it `getStatus()` / `getConsent()` / `getSource()` already return `'pending'` / `null` / `null`); then the banner asks again (`shown`, status `'shown'`). If scripts of that choice already ran, the page reloads right after that `change` event: no banner and no `shown` event before it goes away, and the reloaded page asks. `'withdrawn'` appears only in this `change` event, never in `getSource()`.
@@ -128,9 +128,11 @@ A link to reopen the preferences, for your footer:
 
 ## What is stored on the visitor's device
 
-One first-party cookie and the same value in local storage, both named `fb_consent`: a random consent ID, the choices, the banner version and the date. With the hosted service a cached copy of the published settings is kept in local storage (`fb_cfg_<site>`).
+One first-party cookie and the same value in local storage, both named `fb_consent`: a random consent ID, the choices, the banner version and the date. With the hosted service a cached copy of the published settings is kept in local storage (`fb_cfg_<site>`). A record for the consent log waits there too (`fb_log_<site>`) until the server confirms it, normally less than a second.
 
 When the hosted service is used, each decision is sent to the consent log with the site ID, consent ID, choices, banner version, banner language, a short fingerprint of the banner texts that were shown (`text_hash`, so a record can be matched to the wording on screen) and page address. The server stores the country and a salted hash of the IP address, never the IP itself. Details: [Privacy Policy](https://frostbanner.com/privacy/) and [DPA](https://frostbanner.com/dpa/).
+
+A record that did not get through (no connection, server error) is sent again: on the same page after 5 and 30 seconds, then on later pages, at most 8 times within 7 days. The server keeps a repeated record once (it is recognised by consent ID, time and action), so an `endpoint` of your own should do the same. It should answer with a CORS header (`Access-Control-Allow-Origin`); without one the browser hides the answer and the record counts as not delivered. A record sent more than a second after the choice carries `age`, the delay in milliseconds, so the log can show the time of the choice.
 
 ## Compliance
 

@@ -12,7 +12,10 @@
     1. consent expiry (maxAgeDays) with an old ts in localStorage,
     2. XSS through accent, policyUrl and category keys,
     3. order of lib.js + an inline script that uses it,
-    4. scripts and iframes added after page load.
+    4. scripts and iframes added after page load,
+    …
+    23. EU-only banner: the country of the visitor (old cache, no answer, unknown country),
+    24. delivery of the consent log (no connection, server errors, given up in the end).
   Runs only on localhost / 127.0.0.1 / *.localhost / *.test.
   Results: the table below, document.title ("PASS n/n" / "FAIL …") and window.releaseCheck.
   Another build: ?bundle=<url>, e.g. ?bundle=https://app.frostbanner.com/v1/fb.js (default ../dist/fb.min.js).
@@ -78,6 +81,49 @@
         return fake ? new Response(JSON.stringify(fake), { status: 200, headers: { 'Content-Type': 'application/json' } }) : realFetch.apply(window, a);
       });
     };
+  }
+  // ?oldcfg={minutes, country}: dashboard settings (Pro, EU-only) cached that many minutes ago, with the
+  // country the visitor was in then. ?nowcfg=<country>|fail: what the settings request answers now.
+  var EUCFG = { template: 'frost', plan: 'pro', lang: 'en', categories: ['necessary', 'analytics', 'marketing', 'functional'] };
+  if (q.has('oldcfg')) {
+    var old = JSON.parse(q.get('oldcfg'));
+    localStorage.setItem('fb_cfg_' + frostBannerConfig.site, JSON.stringify({ t: Date.now() - old.minutes * 6e4,
+      c: Object.assign({}, EUCFG, { geo: { mode: 'eu', country: old.country } }) }));
+  }
+  if (q.has('nowcfg')) {
+    var fetch0 = window.fetch, now0 = q.get('nowcfg');
+    window.cfgRequests = 0;
+    window.fetch = function (u) {
+      if (!/\/v1\/config\//.test(String(u))) return fetch0.apply(window, arguments);
+      cfgRequests++;
+      return new Promise(function (r) { setTimeout(r, 300); }).then(function () {
+        if (now0 === 'fail') throw new TypeError('Failed to fetch');
+        return new Response(JSON.stringify(Object.assign({}, EUCFG, { geo: { mode: 'eu', country: now0 } })), { status: 200 });
+      });
+    };
+  }
+  // ?log=0,500,201: answers of the consent log, one per request (0 = no connection, the last one repeats).
+  // -1 = no answer ever. Requests are kept in window.logged. ?nokeep=1: an old browser without fetch keepalive.
+  // ?nostore=1: local storage refuses to store undelivered records.
+  if (q.has('log')) {
+    var fetch1 = window.fetch, answers = q.get('log').split(',').map(Number);
+    window.logged = [];
+    window.fetch = function (u, o) {
+      if (!/\/v1\/consent$/.test(String(u))) return fetch1.apply(window, arguments);
+      var st = answers[Math.min(logged.length, answers.length - 1)];
+      logged.push({ body: JSON.parse(o.body), at: Date.now(), keepalive: o.keepalive, headers: o.headers || null });
+      if (st < 0) return new Promise(function () {});
+      return st ? Promise.resolve(new Response('{}', { status: st })) : Promise.reject(new TypeError('Failed to fetch'));
+    };
+    window.beacons = [];
+    navigator.sendBeacon = function (u, b) { beacons.push(JSON.parse(b)); return true; };
+  }
+  if (q.get('nokeep') === '1') delete Request.prototype.keepalive;
+  // ?oddfetch=undefined|throw: the page has replaced fetch with a function that returns nothing or throws
+  if (q.has('oddfetch')) window.fetch = function () { if (q.get('oddfetch') === 'throw') throw new Error('blocked'); };
+  if (q.get('nostore') === '1') {
+    var set0 = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (k) { if (/^fb_log_/.test(k)) throw new Error('QuotaExceededError'); return set0.apply(this, arguments); };
   }
   // getStatus()/getSource() at the moment the script's onload fires
   window.recordOnload = function () {
@@ -1291,6 +1337,177 @@ if (!FB_LOCAL) {
       p.done();
     } catch (e) {
       check('22. preferences after a choice: group stopped by an exception', 'no exception', String(e && e.message || e), false);
+    }
+
+    // ---------- 23. EU-only banner: where is the visitor now? ----------
+    group('23. EU-only banner and the country of the visitor');
+    try {
+      var n23 = 0;
+      var visit = async function (params, ms) {
+        var pp = await open(Object.assign({ cfg: JSON.stringify({ site: 'rc-geo-' + Date.now() + '-' + (n23++) }) }, params));
+        await waitFor(function () { return pp.W.FrostBanner && pp.W.FrostBanner.getStatus() !== 'pending'; }, ms || 4000);
+        await tick(150);
+        var r = { status: pp.W.FrostBanner.getStatus(), source: pp.W.FrostBanner.getSource(), ran: pp.W.order.indexOf('inline lib=true') > -1, banner: !!pp.card(), requests: pp.W.cfgRequests };
+        pp.done();
+        return r;
+      };
+      var asked = function (r) { return r.status === 'shown' && r.banner && !r.ran; };
+      var notAsked = function (r) { return r.status === 'decided' && r.source === 'outside_region' && !r.banner; };
+      v = await visit({ oldcfg: '{"minutes":43200,"country":"US"}', nowcfg: 'DE' });
+      check('settings cached 30 days ago in the US, visitor now in Germany: asked on the first page', 'shown, no script ran', v, asked(v));
+      v = await visit({ oldcfg: '{"minutes":11,"country":"US"}', nowcfg: 'fail' });
+      check('settings cached in the US, no answer from the server: asked', 'shown, no script ran', v, asked(v));
+      v = await visit({ oldcfg: '{"minutes":43200,"country":"US"}', nowcfg: 'US' });
+      check('settings cached in the US, visitor still in the US: not asked', 'decided, outside_region', v, notAsked(v));
+      v = await visit({ oldcfg: '{"minutes":5,"country":"US"}', nowcfg: 'fail' });
+      check('settings cached 5 minutes ago are used without a request', 'outside_region, 0 requests', v, notAsked(v) && v.requests === 0);
+      v = await visit({ oldcfg: '{"minutes":-600,"country":"US"}', nowcfg: 'DE' });
+      check('cache dated in the future (clock set back) is not trusted', 'shown', v, asked(v));
+      v = await visit({ oldcfg: '{"minutes":43200,"country":"DE"}', nowcfg: 'DE' });
+      check('settings cached in Germany: the banner does not wait for the server', 'shown, 1 request in the background', v, asked(v) && v.requests === 1);
+      v = await visit({ oldcfg: '{"minutes":43200,"country":"US"}', nowcfg: 'DE', age: 10 });
+      check('a visitor who has already chosen keeps the choice', 'decided, restore', v, v.status === 'decided' && v.source === 'restore' && v.ran);
+      for (var c23 of ['XX', 'T1', 'EU', 'RE', 'GP', 'AX']) {
+        v = await visit({ nowcfg: c23 });
+        check('country ' + c23 + (/^(XX|T1|EU)$/.test(c23) ? ' (unknown)' : ' (EU territory)') + ': asked', 'shown', v, asked(v));
+      }
+      v = await visit({ nowcfg: 'BR' });
+      check('first visit from Brazil: not asked', 'decided, outside_region', v, notAsked(v));
+    } catch (e) {
+      check('23. country: group stopped by an exception', 'no exception', String(e && e.message || e), false);
+    }
+
+    // ---------- 24. consent log: a record is not lost ----------
+    group('24. Delivery of the consent log');
+    try {
+      var n24 = 0;
+      var newSite = function () { return 'rc-log-' + Date.now() + '-' + (n24++); };
+      var queue = function (s) { try { return JSON.parse(localStorage.getItem('fb_log_' + s)) || []; } catch (e) { return ['unreadable']; } };
+      var visitLog = function (s, params) { return open(Object.assign({ cfg: JSON.stringify({ site: s, remote: false }) }, params)); };
+      var due = function (s, change) { localStorage.setItem('fb_log_' + s, JSON.stringify(queue(s).map(function (i) { i.t = Date.now() - 1; if (change) change(i); return i; }))); };
+      var press = function (pp, a) { pp.sr().querySelector('button[data-a="' + a + '"]').click(); };
+
+      var s24 = newSite();
+      p = await visitLog(s24, { log: '201' });
+      check('no choice yet: nothing is sent', '0 requests', p.W.logged.length, p.W.logged.length === 0);
+      press(p, 'accept');
+      check('the request starts at once and can outlive the page', '1 request, keepalive, no own headers', p.W.logged,
+        p.W.logged.length === 1 && p.W.logged[0].keepalive === true && !p.W.logged[0].headers);
+      await tick(50);
+      check('confirmed (201): the record leaves local storage', 'empty', queue(s24), localStorage.getItem('fb_log_' + s24) === null);
+      p.done();
+
+      for (var st24 of [0, 500, 503, 429, 408]) {
+        s24 = newSite();
+        p = await visitLog(s24, { log: String(st24) });
+        press(p, 'reject'); await tick(50);
+        var first = p.W.logged[0] && p.W.logged[0].body, q24 = queue(s24);
+        p.done();
+        check('answer ' + (st24 || 'none (no connection)') + ': the record is kept', '1 record, 1 attempt', { queue: q24.length, n: q24[0] && q24[0].n }, q24.length === 1 && q24[0].n === 1);
+        due(s24);
+        p = await visitLog(s24, { log: '201', age: 1 }); await tick(50);
+        var again = p.W.logged[0] && p.W.logged[0].body;
+        check('… and delivered on the next page, once', 'same consent ID and time', { sent: p.W.logged.length, left: queue(s24).length },
+          p.W.logged.length === 1 && again.consent_id === first.consent_id && again.ts === first.ts && again.action === 'reject_all' && queue(s24).length === 0);
+        p.done();
+      }
+
+      for (var bad24 of [400, 403, 404]) {
+        s24 = newSite();
+        p = await visitLog(s24, { log: String(bad24) });
+        press(p, 'accept'); await tick(50);
+        check('answer ' + bad24 + ' (refused for good): not repeated', '1 request, nothing kept', { sent: p.W.logged.length, left: queue(s24).length },
+          p.W.logged.length === 1 && queue(s24).length === 0);
+        p.done();
+      }
+
+      s24 = newSite();
+      p = await visitLog(s24, { log: '0,201' });
+      press(p, 'accept');
+      await waitFor(function () { return p.W.logged.length > 1; }, 8000); await tick(50);
+      var gap = p.W.logged[1] ? p.W.logged[1].at - p.W.logged[0].at : 0;
+      check('the same page tries again after 5 seconds', '2 requests, about 5 s apart, nothing left', { sent: p.W.logged.length, gap: gap, left: queue(s24).length },
+        p.W.logged.length === 2 && gap >= 4900 && gap < 7000 && queue(s24).length === 0);
+      var ages24 = p.W.logged.map(function (x) { return x.body.age; });
+      check('the first request has no age, the repeated one says about 5000 ms', 'none, about 5000', ages24, ages24[0] === undefined && ages24[1] >= 4900 && ages24[1] < 7000);
+      p.done();
+
+      s24 = newSite();
+      p = await visitLog(s24, { log: '0' });
+      press(p, 'accept'); await tick(50); p.done();
+      due(s24, function (i) { i.p.ts -= 36e5; });
+      p = await visitLog(s24, { log: '201', age: 1 }); await tick(50);
+      var age24 = p.W.logged[0] && p.W.logged[0].body.age;
+      check('a late record says how late it is', 'age about 3600000 ms', age24, age24 >= 36e5 && age24 < 36e5 + 6e4);
+      p.done();
+
+      s24 = newSite();
+      p = await visitLog(s24, { log: '0' });
+      press(p, 'accept'); await tick(50); p.done();
+      p = await visitLog(s24, { log: '201', age: 1 }); await tick(50);
+      check('a page opened before the wait is over does not send yet', '0 requests, 1 record', { sent: p.W.logged.length, left: queue(s24).length }, p.W.logged.length === 0 && queue(s24).length === 1);
+      p.done();
+      due(s24, function (i) { i.p.ts -= 8 * 864e5; });
+      p = await visitLog(s24, { log: '201', age: 1 }); await tick(50);
+      check('a record older than 7 days is dropped', 'not sent, removed', { sent: p.W.logged.length, left: queue(s24).length }, p.W.logged.length === 0 && queue(s24).length === 0);
+      p.done();
+
+      s24 = newSite();
+      p = await visitLog(s24, { log: '0' });
+      press(p, 'accept'); await tick(50); p.done();
+      for (var i24 = 0, sent24 = 1; i24 < 12; i24++) { due(s24); p = await visitLog(s24, { log: '0', age: 1 }); await tick(30); sent24 += p.W.logged.length; p.done(); }
+      check('no connection for good: given up after 8 attempts', '8 requests, nothing left', { sent: sent24, left: queue(s24).length }, sent24 === 8 && queue(s24).length === 0);
+
+      s24 = newSite();
+      p = await visitLog(s24, { log: '0' });
+      press(p, 'accept'); await tick(50);
+      p.W.FrostBanner.open(); p.sr().querySelector('input[data-c="analytics"]').click(); press(p, 'save'); await tick(50);
+      check('two choices without a connection: both are kept', '2 records', queue(s24).map(function (i) { return i.p.action; }), queue(s24).map(function (i) { return i.p.action; }).join() === 'accept_all,custom');
+      p.done();
+
+      s24 = newSite();
+      p = await visitLog(s24, { log: '0', nostore: '1' });
+      press(p, 'accept'); await tick(300);
+      check('storage refuses the record: no rapid repeats, the choice works', '1 request, decided', { sent: p.W.logged.length, status: p.W.FrostBanner.getStatus() }, p.W.logged.length === 1 && p.W.FrostBanner.getStatus() === 'decided');
+      var B24 = p.W.beacons;
+      p.W.dispatchEvent(new p.W.Event('pagehide'));
+      check('… and it is sent once more when the page closes', '1 beacon with this choice', B24, B24.length === 1 && B24[0].action === 'accept_all');
+      p.done();
+
+      // a page that replaces fetch with something that returns nothing, or throws
+      for (var odd24 of ['undefined', 'throw']) {
+        s24 = newSite();
+        p = await visitLog(s24, { log: '0', oddfetch: odd24 });
+        press(p, 'accept'); await tick(50);
+        check('page with a broken fetch (' + odd24 + '): the choice works, the floating button appears', 'decided, no card, record kept',
+          { status: p.W.FrostBanner.getStatus(), card: !!p.card(), fab: !!p.sr().querySelector('.fab'), left: queue(s24).length },
+          p.W.FrostBanner.getStatus() === 'decided' && !p.card() && !!p.sr().querySelector('.fab') && queue(s24).length === 1);
+        p.done();
+        due(s24);
+        p = await visitLog(s24, { log: '0', oddfetch: odd24, age: 1 }); await tick(50);
+        check('… and the next page with that record waiting still has FrostBanner', 'getStatus() = decided', typeof p.W.FrostBanner, !!p.W.FrostBanner && p.W.FrostBanner.getStatus() === 'decided');
+        p.done();
+      }
+
+      for (var keep24 of [false, true]) {
+        s24 = newSite();
+        p = await visitLog(s24, keep24 ? { log: '-1' } : { log: '-1', nokeep: '1' });
+        press(p, 'accept'); await tick(50);
+        p.W.dispatchEvent(new p.W.Event('pagehide'));
+        check('page closed before the answer, ' + (keep24 ? 'browser with keepalive: no second request' : 'old browser: sent once more as a beacon'),
+          (keep24 ? 0 : 1) + ' beacons, record kept', { beacons: p.W.beacons.length, left: queue(s24).length }, p.W.beacons.length === (keep24 ? 0 : 1) && queue(s24).length === 1);
+        p.done();
+      }
+
+      s24 = newSite();
+      localStorage.setItem('fb_log_' + s24, '[null,1,{"p":null},{"p":{"ts":"x"},"n":0,"t":0},"<img onerror=1>"]');
+      p = await visitLog(s24, { log: '201' });
+      check('damaged list in local storage is harmless', 'banner shown, nothing sent', { banner: !!p.card(), sent: p.W.logged.length }, !!p.card() && p.W.logged.length === 0);
+      press(p, 'accept'); await tick(50);
+      check('… and is cleaned up by the next choice', 'removed', localStorage.getItem('fb_log_' + s24), localStorage.getItem('fb_log_' + s24) === null);
+      p.done();
+    } catch (e) {
+      check('24. consent log delivery: group stopped by an exception', 'no exception', String(e && e.stack || e), false);
     }
 
     // ---------- summary ----------

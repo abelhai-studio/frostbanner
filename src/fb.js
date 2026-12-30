@@ -1,4 +1,4 @@
-/*! FrostBanner v0.5.2 — beautiful cookie banners */
+/*! FrostBanner v0.5.3 — beautiful cookie banners */
 (function (w, d) {
   'use strict';
   if (w.FrostBanner) return;
@@ -6,6 +6,8 @@
   // ---------- constants ----------
   var KEY = 'fb_consent';
   var EU = 'AT BE BG HR CY CZ DK EE FI FR DE GR HU IE IT LV LT LU MT NL PL PT RO SK SI ES SE IS LI NO GB CH'.split(' ');
+  // EU territories that have a country code of their own: EU law applies there, the banner is shown.
+  var EUT = 'AX GF GP MF MQ RE YT'.split(' ');
   // FrostBanner category -> Google Consent Mode v2 keys
   var GCM = {
     analytics: ['analytics_storage'],
@@ -408,7 +410,7 @@
     stored = { v: cfg.version, cv: consentVersion(), k: catKey(), id: (prev && typeof prev.id === 'string' && prev.id) || uid(), ts: Date.now(), c: c };
     writeStore(stored);
     apply(c, action);
-    log(stored, action);   // sendBeacon survives the reload
+    log(stored, action);   // the request survives the reload (keepalive); unconfirmed, it is repeated later
     // The banner is replaced by the floating button: if the choice was made in the banner (focus
     // inside it), focus moves to the button instead of being lost. Choices made elsewhere (the
     // "Allow and show" button of an embed) keep the focus where it is.
@@ -436,13 +438,87 @@
     if (gpc()) p.gpc = true;
     emit('log', p);
     if (!cfg.endpoint) return;
-    try {
-      var b = JSON.stringify(p);
-      if (!(navigator.sendBeacon && navigator.sendBeacon(cfg.endpoint, b))) {
-        fetch(cfg.endpoint, { method: 'POST', body: b, keepalive: true, headers: { 'Content-Type': 'application/json' } }).catch(function () {});
-      }
-    } catch (e) {}
+    if (typeof fetch !== 'function') { beacon(JSON.stringify(p)); return; }
+    // Whatever goes wrong here (a page may replace fetch with its own), the banner goes on.
+    try { addPending({ p: p, n: 0, t: 0 }); flush(); } catch (e) {}
   }
+
+  // ---------- delivery of the consent log ----------
+  // A record waits in local storage (fb_log_<site>) until the server has confirmed it, and is removed
+  // then: normally within a second. After a network or server error it is sent again, later on this page
+  // or on one of the next pages. The server recognises a repeated record (consent ID, ts, action) and
+  // keeps it once. A record that stays undelivered is given up after WAITS or after MAX_AGE.
+  var QK = 'fb_log_' + cfg.site, QMAX = 20, MAX_AGE = 6048e5;                // 7 days
+  var WAITS = [5e3, 3e4, 3e5, 36e5, 216e5, 864e5, 864e5];                    // 5 s, 30 s, 5 min, 1 h, 6 h, 1 day, 1 day
+  var unsaved = [];                                                          // records of this page when storage is blocked or full
+  var tried = {}, sending = {}, qTimer = null;                               // attempts made on this page, requests in flight
+  var KEEP = false;                                                          // the request outlives the page
+  try { KEEP = 'keepalive' in Request.prototype; } catch (e) {}
+  function qid(i) { return i.p.consent_id + '|' + i.p.ts + '|' + i.p.action; }
+  function readQ() {
+    try {
+      return JSON.parse(w.localStorage.getItem(QK)).filter(function (i) {
+        return i && i.p && typeof i.p.ts === 'number' && typeof i.n === 'number' && typeof i.t === 'number';
+      });
+    } catch (e) { return []; }
+  }
+  function writeQ(q) {
+    try {
+      if (q.length) w.localStorage.setItem(QK, JSON.stringify(q.slice(-QMAX))); else w.localStorage.removeItem(QK);
+      return true;
+    } catch (e) { return false; }
+  }
+  function addPending(i) { if (!writeQ(readQ().concat(i))) unsaved.push(i); }
+  function dropPending(k) {
+    function rest(i) { return qid(i) !== k; }
+    var q = readQ(), left = q.filter(rest);
+    if (left.length !== q.length) writeQ(left);
+    unsaved = unsaved.filter(rest);
+  }
+  function beacon(b) { try { return navigator.sendBeacon(cfg.endpoint, b); } catch (e) { return false; } }
+  function payload(i) {
+    var late = Date.now() - i.p.ts;   // sent more than a second after the choice: say how long ago (ms)
+    return JSON.stringify(late > 1e3 ? assign({}, i.p, { age: late }) : i.p);
+  }
+  function flush() {
+    clearTimeout(qTimer); qTimer = null;
+    var now = Date.now(), next = Infinity;
+    readQ().concat(unsaved).forEach(function (i) {
+      var k = qid(i), m = tried[k];
+      if (sending[k]) return;                             // done() comes back here if it fails
+      if (m) { i.n = Math.max(i.n, m.n); i.t = Math.max(i.t, m.t); }   // the stored copy may not have been updated
+      if (i.n > WAITS.length || now - i.p.ts > MAX_AGE) return dropPending(k);
+      var left = i.t - now;
+      if (left > 0 && left <= 864e5) next = Math.min(next, left);      // more than a day: the clock was set back
+      else send(i, k, now);
+    });
+    // Short waits are kept on this page; longer ones are picked up by a later page.
+    if (next <= 6e4) qTimer = setTimeout(flush, next + 50);
+  }
+  function send(i, k, now) {
+    // The attempt is counted before it is made: the page may be gone before the answer.
+    i.n++; i.t = now + (WAITS[i.n - 1] || 0);
+    tried[k] = { n: i.n, t: i.t };
+    writeQ(readQ().map(function (x) { return qid(x) === k ? i : x; }));
+    // Delivered, or refused for good (4xx: unknown website, wrong domain): done with it.
+    // No answer, 408, 429 and 5xx: try again.
+    function done(s) {
+      delete sending[k];
+      if (s >= 200 && s < 500 && s !== 408 && s !== 429) dropPending(k); else flush();
+    }
+    // Started right here, before a reload that may follow. A string body goes as text/plain, so the
+    // browser sends no preflight request first.
+    var r;
+    sending[k] = payload(i);
+    try { r = fetch(cfg.endpoint, { method: 'POST', body: sending[k], keepalive: true, credentials: 'omit' }); } catch (e) { r = null; }
+    // Promise.resolve: a fetch replaced by the page may return something else (then there is no answer).
+    Promise.resolve(r).then(function (x) { done(x && x.status || 0); }, function () { done(0); });
+  }
+  // Leaving the page: a last try for what would be lost with it.
+  w.addEventListener('pagehide', function () {
+    if (!KEEP) for (var k in sending) beacon(sending[k]);
+    unsaved.forEach(function (i) { if (!sending[qid(i)]) beacon(payload(i)); });
+  });
   // Global Privacy Control (navigator.globalPrivacyControl): the browser asks not to share or sell
   // data for advertising. "Accept all" and outside-region acceptance then leave marketing off;
   // the visitor can still switch it on explicitly (preferences, "Allow and show"). respectGpc: false opts out.
@@ -704,9 +780,11 @@
   function rerender() { if (mode === 'banner') render(view); else if (mode === 'fab') showFab(); }
 
   // ---------- boot ----------
+  // EU-only banner: is this visitor asked? An unknown country counts as inside the region. Besides an
+  // empty value these are codes that name no country: XX (no data), T1 (Tor), EU and AP (only the continent).
   function inRegion() {
-    var g = cfg.geo || {};
-    return g.mode !== 'eu' || !g.country || EU.indexOf(String(g.country).toUpperCase()) > -1;
+    var g = cfg.geo || {}, c = String(g.country || '').toUpperCase();
+    return g.mode !== 'eu' || !/^[A-Z]{2}$/.test(c) || /^(XX|EU|AP)$/.test(c) || EU.concat(EUT).indexOf(c) > -1;
   }
   function valid(s) {
     if (!s || !s.c) return false;
@@ -821,6 +899,9 @@
   // ---------- remote config: /v1/config/:site, cached in localStorage ----------
   // Fresh cache (< 10 min): used as is. Stale cache: used now, refreshed in the background.
   // No cache: wait for the server (max 2.5 s), then fall back to the inline config.
+  // Exception, EU-only banner: the country in a stale cache says where the visitor was then, not where
+  // they are now. If it is outside the region it is not used: a visitor without a valid choice waits for
+  // the server, and without an answer the country is unknown, so the banner asks.
   var CK = 'fb_cfg_' + cfg.site, FRESH = 6e5;
   function cfgUrl() { try { return new URL('/v1/config/' + encodeURIComponent(cfg.site), cfg.endpoint).href; } catch (e) { return null; } }
   function readCache() { try { var o = JSON.parse(w.localStorage.getItem(CK)); return o && o.t ? o : null; } catch (e) { return null; } }
@@ -840,22 +921,26 @@
   function boot() {
     var remote = user.remote !== false && cfg.site !== 'demo' && cfg.endpoint && !cfg.container;
     if (!remote) return ready();
-    var c = readCache();
+    var c = readCache(), wait = true;
     if (c && c.c) {
       useRemote(c.c);
-      if (Date.now() - c.t > FRESH) fetchRemote(function () {});
-      return ready();
+      var age = Date.now() - c.t, fresh = age >= 0 && age <= FRESH;   // age < 0: the clock was set back
+      wait = false;
+      if (!fresh && !inRegion()) { cfg.geo.country = null; wait = !valid(readStore()); }
+      if (!fresh && !wait) fetchRemote(function () {});
     }
+    if (!wait) return ready();
     fetchRemote(function (r) { if (r) useRemote(r); ready(); });
   }
   function ready() {
     if (d.readyState === 'loading') d.addEventListener('DOMContentLoaded', start); else start();
   }
   boot();
+  try { if (cfg.endpoint) flush(); } catch (e) {}   // records an earlier page could not deliver
 
   // ---------- public API ----------
   w.FrostBanner = {
-    version: '0.5.2',
+    version: '0.5.3',
     open: function () { openPrefs(); },
     getConsent: function () { return state ? assign({}, state) : null; },
     getStatus: function () { return status; },   // 'pending' | 'shown' | 'decided'

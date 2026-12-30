@@ -4,6 +4,13 @@ All notable changes to the FrostBanner widget. The format follows [Keep a Change
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-30
+
+### Fixed
+- EU-only banner: the visitor's country is no longer taken from old cached settings. A visitor who had opened the site outside the EU and came back later from an EU country was treated as outside the region on the first page, and the blocked scripts ran without a question. Now a country outside the region is not taken from cached settings older than 10 minutes: a visitor who has not chosen yet waits for the server (at most 2.5 seconds), and sees the banner if there is no answer. A choice already made is applied at once, as before.
+- EU-only banner: an unknown country (`XX`, Tor, or only a continent) counts as inside the region, and so do the EU territories with a country code of their own (Åland, French Guiana, Guadeloupe, Martinique, Mayotte, Réunion, Saint Martin).
+- Consent log: a record is no longer lost when the server cannot be reached or answers with an error. It is kept in local storage and sent again, at most 8 times within 7 days, with its delay (`age`); the server stores a repeated record once.
+
 ## [0.5.2] - 2026-11-29
 
 ### Fixed
